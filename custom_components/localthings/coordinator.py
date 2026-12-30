@@ -9,6 +9,7 @@ import logging
 import math
 import threading
 import time
+from bisect import bisect_right
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
@@ -606,6 +607,13 @@ class LocalThingsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     _DORMANT_RETRY_MAX_CYCLES: int = 120
     _DORMANT_SEED_TIMEOUT_S: float = 3.0
     _POLL_TIMEOUT_S: float = 35.0
+    # Observe mode reads a few hrefs a cycle instead of /device/0 (_rotates),
+    # after this many initial full sweeps catch up a short first read (#807).
+    _ROTATION_BATCH: int = 4
+    _ROTATION_REST_BATCH: int = 1
+    _ROTATION_TIMEOUT_S: float = 5.0
+    _ROTATION_BUDGET_S: float = 20.0
+    _ROTATE_AFTER_CYCLES: int = 10
     # Summary polls run every 30 s; probe hrefs get one read per this many
     # cycles (~30 min). A usage file gains one record a day and costs a
     # multi-KB blockwise transfer, so anything faster is pure waste
@@ -694,6 +702,9 @@ class LocalThingsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Per dormant sub-unit key: the cycle its seed is next read at, and
         # the current backoff -- see _recover_dormant.
         self._cycles = 0
+        self._rotation_after = ["", ""]
+        self._rotated = False
+        self._written: set[str] = set()
         self._dormant_due: dict[str, int] = {}
         self._dormant_backoff: dict[str, int] = {}
         self._snapshot_store = snapshot_store(hass, entry)
@@ -2149,8 +2160,88 @@ class LocalThingsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.data = flatten(self.bound, self.entity_resources())
         self.async_update_listeners()
 
+    def _rotates(self) -> bool:
+        """Whether this cycle reads a few hrefs in turn instead of /device/0.
+
+        Repeated full reads wear some boards out: two air conditioners
+        restarted their SmartThings stack after a steady number of them
+        (#846). Pushes cover most state once observe mode holds, so a session
+        then needs only the one full read it opened with.
+
+        A live unit's missing href still gets full sweeps so
+        _track_unconfirmed can let go of it; a dormant sub-unit's or an
+        unplugged probe's (dynamic_presence) doesn't."""
+        if (
+            self._observe.mode != MODE_OBSERVE
+            or self._observe.session is not self._session
+            or self._flat
+            or self._cycles < self._ROTATE_AFTER_CYCLES
+        ):
+            return False
+        if not self._unconfirmed or self._cycles >= self._PRUNE_AFTER_CYCLES:
+            return True
+        live = {MAIN.key, *(su.key for su in self.subdevices)}
+        dynamic = {b.href for b in self.bound if b.desc.dynamic_presence}
+        return not any(owner in live and h not in dynamic for h, owner in self._unconfirmed.items())
+
+    def _rotation_hrefs(self) -> tuple[list[str], list[str]]:
+        """What the rotation reads: the hrefs entities use, pushed ones
+        included, since a lost push shows only on a read (#507); and the
+        coverage-only rest, which some entities look things up in
+        (/wm/setinfo/vs/0). Not the ones the sub-polls or the probe pass
+        already read, nor ones _track_unconfirmed already let go of."""
+        units = (MAIN, *self.subdevices)
+        skip = {su.to_actual(href) for su in units for href in PROBE_HREFS}
+        skip |= self._observe.fallback_hrefs | self._pruned
+        used = {b.href for b in self.bound if b.subdevice in units}
+        used.update(self._hot_hrefs, self._warm_hrefs)
+        return sorted(used - skip), sorted(set(self._cold_hrefs) - used - skip)
+
+    def _written_hrefs(self) -> list[str]:
+        """Hrefs a command wrote to, until one read after the settle window:
+        a write the appliance dropped pushes nothing, and its optimistic value
+        would otherwise stand for a whole lap."""
+        written = sorted(self._written)
+        self._written.difference_update(h for h in written if not self.write_settling(h))
+        # What was never read is a command path, a collection, or #1268.
+        return [
+            h for h in written if self._cache.get(h) is not None and not self._write_value_only(h)
+        ]
+
+    def _poll_rotation_blocking(self, sess: Transport) -> dict[str, dict]:
+        """Read what was just written and the rotation's next slice. Blocking.
+        No answer fails the cycle only if the session doesn't answer either."""
+        used, rest = self._rotation_hrefs()
+        batch = self._written_hrefs()
+        for idx, (hrefs, size) in enumerate(
+            ((used, self._ROTATION_BATCH), (rest, self._ROTATION_REST_BATCH))
+        ):
+            if not hrefs:
+                continue
+            start = bisect_right(hrefs, self._rotation_after[idx]) % len(hrefs)
+            picked = [hrefs[(start + i) % len(hrefs)] for i in range(min(size, len(hrefs)))]
+            self._rotation_after[idx] = picked[-1]
+            batch += picked
+        batch = list(dict.fromkeys(batch))
+        results = dict(
+            iter_resources(
+                sess,
+                batch,
+                timeout=self._ROTATION_TIMEOUT_S,
+                budget=self._ROTATION_BUDGET_S,
+                logger=self._log,
+                # async_close drops the session without the lock.
+                stop=lambda: self._session is not sess,
+            )
+        )
+        if not results and not self._session_answers(sess):
+            self._close_session()
+            raise DeviceSilent("rotation: the session no longer answers")
+        return results
+
     def _poll_once(self) -> dict[str, dict]:
-        """GET /device/0, return parsed resources. Blocking.
+        """GET /device/0, or a few hrefs in its place (_rotates); return
+        parsed resources. Blocking.
 
         A `TimeoutError` here means one block's ACK didn't arrive in time,
         which is either a slow transfer or a session the appliance has
@@ -2181,6 +2272,11 @@ class LocalThingsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._handshake_failed = False
         sess = self._session
         assert sess is not None
+        self._rotated = self._rotates()
+        if self._rotated:
+            return self._poll_rotation_blocking(sess)
+        if self._written:
+            self._written = {h for h in self._written if self.write_settling(h)}
         if self._flat and not self._read_mode_checked:
             self._read_mode_checked = True
             self._flat = not self._device0_answers(sess)
@@ -4533,8 +4629,12 @@ class LocalThingsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         self._resubscribe_due = True
                     if self.last_update_success and self._family_pushed_hrefs():
                         await self.hass.async_add_executor_job(self._hold_pushed_hrefs)
+            if self._observe.mode == MODE_OBSERVE and self._observe.session is not self._session:
+                # Same as above, for a session opened outside the poll.
+                self._observe.downgrade_to_poll()
+                self._resubscribe_due = True
 
-        if not self._flat:
+        if not self._flat and not self._rotated:
             await self._async_poll_subdevice_seeds(resources)
         if isinstance(resources, _Polled):
             hrefs, resources = resources.deferred, dict(resources)
@@ -4994,6 +5094,10 @@ class LocalThingsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             bound_entity.subdevice, "/" + "/".join(canonical_path), body, restated
         )
 
+        read_href = (
+            href if href and href != write_href and self._cache.get(write_href) is None else None
+        )
+
         async def _send(path: list[str], payload: dict | list) -> bool:
             return await self._async_put(
                 path,
@@ -5006,6 +5110,7 @@ class LocalThingsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 control_response=desc.control_response or not write_only,
                 confirm_control_refusal=not (write_only or desc.control_response),
                 preflight=_preflight if desc.validation_hrefs else None,
+                read_href=read_href,
             )
 
         try:
@@ -5191,6 +5296,7 @@ class LocalThingsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         control_response: bool = False,
         confirm_control_refusal: bool = False,
         preflight: Callable[[Transport], None] | None = None,
+        read_href: str | None = None,
     ) -> bool:
         """PUT `body`, reconnecting and retrying once on a dead session.
         Raises HomeAssistantError if the retry fails too.
@@ -5223,6 +5329,11 @@ class LocalThingsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 except ServiceValidationError as err:
                     raise _PrepareFailed(err) from err
             sent = True
+            self._written.update(
+                _batch_element_reps(body) if isinstance(body, list) else (write_href,)
+            )
+            if read_href is not None:
+                self._written.add(read_href)
             code, response = sess.write(path_segs, body, timeout=self._POST_TIMEOUT_S)
             self._log.info("PUT %s → code %#04x", write_href, code)
             return code, response
@@ -5897,6 +6008,9 @@ class LocalThingsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         contextlib.nullcontext() if hold_session_lock else self._session_lock
                     )
                     async with per_write_lock:
+                        self._written.update(
+                            _batch_element_reps(payload) if isinstance(payload, list) else (href,)
+                        )
                         before = self.resource(href)
                         code, after, response_body = await self.hass.async_add_executor_job(
                             self._raw_write_blocking, path_segs, payload, href, readback

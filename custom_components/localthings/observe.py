@@ -166,6 +166,8 @@ class ObserveManager:
         self.cache = cache
         self.log = logger or _LOGGER
         self.mode = MODE_POLL
+        # The session observe mode's subscriptions are on.
+        self.session: Any = None
         self.last_mode_change_ts = time.monotonic()
         self.last_mode_change_wall = time.time()
         self._settle_until: dict[str, float] = {}
@@ -653,6 +655,7 @@ class ObserveManager:
         `session` is still the live one under its session lock (issue
         #294) -- committing against a session a reconnect already replaced
         would claim observe mode with nothing left to notice it's dead."""
+        self.session = session
         self.subscribed_hrefs = set(subscribed)
         # Issue #92: subscribed-but-silent hrefs are counted as covered by
         # push if we drop this, but they never emit a notify. Keep them on
@@ -671,6 +674,7 @@ class ObserveManager:
     def abandon_observe_attempt(self) -> None:
         """Drop a failed or stale attempt: no subscriptions worth keeping."""
         self._stop_refresh_task()
+        self.session = None
         self.subscribed_hrefs = set()
         with self._notify_cond:
             self._attempting = set()
@@ -819,10 +823,10 @@ class ObserveManager:
         between doesn't restart the count. It only says nothing changed, and
         a value that changes once a minute gives one every other time (#406).
 
-        This never changes mode or subscriptions. The sweep already
-        re-applies the full /device/0 result to the cache every cycle
-        regardless of mode, so a missed notify never leaves data stale
-        beyond one sweep interval — there's nothing to correct here. And
+        This never changes mode or subscriptions. Whatever a sweep or a
+        rotation slice read is applied to the cache regardless of mode, so
+        a missed notify is corrected by the read that found it —
+        there's nothing to correct here. And
         a still-live OBSERVE session should never be torn down over a
         data-drift inference: some resources (e.g. an alarm's derived
         "triggeredTime") appear to update without ever emitting a notify
@@ -878,6 +882,7 @@ class ObserveManager:
         return found
 
     def downgrade_to_poll(self) -> None:
+        self.session = None
         self.fallback_hrefs = set(self.subscribed_hrefs)
         self.subscribed_hrefs = set()
         self._stop_refresh_task()

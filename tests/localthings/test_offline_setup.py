@@ -1283,7 +1283,7 @@ async def test_a_short_first_read_catches_up_without_a_reload(
     tiered = set(coordinator._hot_hrefs) | set(coordinator._warm_hrefs)
     assert tiered < set(reference._hot_hrefs) | set(reference._warm_hrefs)
     coordinator._observe._set_mode(MODE_OBSERVE)
-    coordinator._session = cast(Any, object())
+    coordinator._session = coordinator._observe.session = cast(Any, object())
 
     with (
         patch.object(coordinator._observe, "add_hrefs") as add_hrefs,
@@ -1630,7 +1630,7 @@ async def test_a_recovered_sub_unit_is_subscribed_in_observe_mode(
     assert await coordinator.async_rehydrate()
     await _first_live_cycle(hass, coordinator, main_only, [])
     coordinator._observe._set_mode(MODE_OBSERVE)
-    coordinator._session = cast(Any, object())
+    coordinator._session = coordinator._observe.session = cast(Any, object())
 
     with (
         patch.object(coordinator._observe, "add_hrefs") as add_hrefs,
